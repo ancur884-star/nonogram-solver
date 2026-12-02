@@ -1,9 +1,14 @@
-// Nonogram solver: exact DP line solving to a fixpoint, full probing
+// Nonogram solver v4: exact DP line solving to a fixpoint, full probing
 // (every unknown cell tried both ways; a contradiction forces the other
 // value and adopts that trial's propagated grid; cells both trials agree
 // on are set), and depth-first search branching on the most constrained
-// line's first unknown cell. Deterministic: fixed work budgets counted in
-// line solves, never the wall clock; no randomness, no clock reads.
+// line's first unknown cell. For unsolved MEDIUMS (max side <= 50) a
+// deterministic MiniSat-style CDCL SAT solver (order+cover encoding,
+// 12,000-conflict budget, max 2 CDCL calls per set) is the fallback; it
+// solves the hard mediums the DFS cannot (5.6k conflicts, ~4.5s each).
+// Bigs are not given to the CDCL (minutes per puzzle there).
+// Deterministic: fixed work budgets counted in line solves / conflicts,
+// never the wall clock; no randomness, no clock reads.
 // Budgets by puzzle size (max side): <=30: 50k, <=50: 400k, else 40k work.
 // Unsolved puzzles still write a valid-format grid (unknowns as '.').
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -184,7 +189,7 @@ function mostConstrainedLine(p, grid) {
   return best;
 }
 
-function solvePuzzle(p, budget) {
+function solvePuzzle(p, budget, cdclBudget) {
   const { width: W, height: H } = p;
   const sc = makeScratch(W, H);
   const work = { n: 0 };
@@ -264,7 +269,410 @@ function solvePuzzle(p, budget) {
   bestGrid = grid0;
   dfs(grid0, 0);
   if (solvedGrid) return { solved: true, grid: solvedGrid };
+  // CDCL fallback for unsolved mediums (max side <= 50), at most
+  // cdclBudget.maxCalls times per set, 12,000-conflict budget each.
+  // Bigs are skipped: the CDCL is too slow there (minutes per puzzle).
+  if (cdclBudget && Math.max(W, H) <= 50 && cdclBudget.calls < cdclBudget.maxCalls) {
+    cdclBudget.calls++;
+    const cnf = encodePuzzle(p);
+    if (cnf) {
+      const cr = solveCDCL(cnf.nvars, cnf.clauses, { maxConflicts: 12000 });
+      if (cr.status === 'sat') {
+        const grid = new Int8Array(W * H);
+        for (let y = 0; y < H; y++)
+          for (let x = 0; x < W; x++)
+            grid[y * W + x] = cr.model[cnf.cellVar(y, x) - 1] === 1 ? FILLED : EMPTY;
+        if (verify(p, grid)) return { solved: true, grid };
+      }
+    }
+  }
   return { solved: false, grid: bestGrid };
+}
+
+// ---------- SAT fallback (CDCL) for unsolved mediums ----------
+// Order+cover encoding (nonosolve's encoding 2). Cell (r,c) is variable
+// r*W+c+1. Per line (length n, blocks c[0..k-1]):
+//   Y[j][p]: "block j starts at or before p" (monotone, ordered)
+//   cover v[j][i] <-> Y[j][i] & ~Y[j][i-c[j]]; cell x[i] <-> OR of covers.
+// Returns {nvars, clauses, cellVar} or null if a line is infeasible.
+function encodePuzzle(p) {
+  const { width: W, height: H } = p;
+  const N = W * H;
+  const clauses = [];
+  let nvars = N;
+  const newVar = () => ++nvars;
+  const cellVar = (r, c) => r * W + c + 1;
+
+  function encodeLine(n, clue, xv) {
+    const k = clue.length;
+    if (k === 0) {
+      for (let i = 0; i < n; i++) clauses.push([-xv[i]]);
+      return true;
+    }
+    const lo = new Array(k), hi = new Array(k);
+    let pos = 0;
+    for (let j = 0; j < k; j++) { lo[j] = pos; pos += clue[j] + 1; }
+    pos = n;
+    for (let j = k - 1; j >= 0; j--) { hi[j] = pos - clue[j]; pos = hi[j] - 1; }
+    for (let j = 0; j < k; j++) if (lo[j] > hi[j]) return false;
+    const Y = [];
+    for (let j = 0; j < k; j++) {
+      Y[j] = new Array(n + 1).fill(0);
+      for (let pp = lo[j]; pp < hi[j]; pp++) Y[j][pp] = newVar();
+    }
+    const TRUE = 1e9, FALSE = 0;
+    const ylit = (j, pp) => {
+      if (pp < lo[j]) return FALSE;
+      if (pp >= hi[j]) return TRUE;
+      return Y[j][pp];
+    };
+    const neg = (x) => (x === TRUE ? FALSE : x === FALSE ? TRUE : -x);
+    const add = (cl) => {
+      const out = [];
+      for (const x of cl) {
+        if (x === FALSE) continue;
+        if (x === TRUE) return;
+        out.push(x);
+      }
+      clauses.push(out);
+    };
+    for (let j = 0; j < k; j++)
+      for (let pp = lo[j]; pp < hi[j]; pp++) add([neg(ylit(j, pp)), ylit(j, pp + 1)]);
+    for (let j = 0; j + 1 < k; j++)
+      for (let pp = lo[j + 1]; pp <= hi[j + 1]; pp++) add([neg(ylit(j + 1, pp)), ylit(j, pp - clue[j] - 1)]);
+    const cov = Array.from({ length: n }, () => []);
+    for (let j = 0; j < k; j++) {
+      for (let i = lo[j]; i < hi[j] + clue[j]; i++) {
+        const a = ylit(j, i), b = neg(ylit(j, i - clue[j]));
+        const v = newVar();
+        add([-v, a]);
+        add([-v, b]);
+        add([v, neg(a), neg(b)]);
+        add([-v, xv[i]]);
+        cov[i].push(v);
+      }
+    }
+    for (let i = 0; i < n; i++) add([-xv[i], ...cov[i]]);
+    return true;
+  }
+
+  const xv = new Array(Math.max(W, H)).fill(0);
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) xv[c] = cellVar(r, c);
+    if (!encodeLine(W, p.rows[r], xv)) return null;
+  }
+  for (let c = 0; c < W; c++) {
+    for (let r = 0; r < H; r++) xv[r] = cellVar(r, c);
+    if (!encodeLine(H, p.cols[c], xv)) return null;
+  }
+  return { nvars, clauses, cellVar };
+}
+
+// Deterministic MiniSat-style CDCL SAT solver (pure JS, no randomness,
+// no wall clock - all cutoffs are conflict counts, so two runs on the same
+// input produce the same output). Literals (MiniSat style): var v is
+// 0-based; lit = 2*v + s, s=0 positive (x_v), s=1 negative (~x_v).
+// Input clauses are arrays of DIMACS ints (1-based var, sign by +/-).
+// solveCDCL(nvars, dimacsClauses, opts) -> {status:'sat'|'unsat'|'unknown',
+//   model?, conflicts, decisions, propagations}
+function solveCDCL(nvars, dimacsClauses, opts = {}) {
+  const maxConflicts = opts.maxConflicts ?? 100000;
+  const clauses = [];
+  const toLit = (d) => {
+    const v = Math.abs(d) - 1;
+    return 2 * v + (d < 0 ? 1 : 0);
+  };
+  for (const cl of dimacsClauses) {
+    if (cl.length === 0) return { status: 'unsat', conflicts: 0, decisions: 0, propagations: 0 };
+    const lits = new Int32Array(cl.map(toLit));
+    clauses.push({ lits, learnt: false, lbd: 0, activity: 0 });
+  }
+
+  const assign = new Int8Array(nvars);
+  const level = new Int32Array(nvars);
+  const reason = new Int32Array(nvars).fill(-1);
+  const phase = new Int8Array(nvars);
+  const activity = new Float64Array(nvars);
+  const seen = new Uint8Array(nvars);
+
+  const litTrue = (p) => {
+    const a = assign[p >> 1];
+    return a !== 0 && ((a === 1) === ((p & 1) === 0));
+  };
+  const litFalse = (p) => {
+    const a = assign[p >> 1];
+    return a !== 0 && ((a === 1) === ((p & 1) === 1));
+  };
+
+  const watches = Array.from({ length: 2 * nvars }, () => []);
+  for (let ci = 0; ci < clauses.length; ci++) {
+    const lits = clauses[ci].lits;
+    if (lits.length > 1) {
+      watches[lits[0]].push(ci);
+      watches[lits[1]].push(ci);
+    }
+  }
+
+  const trail = [];
+  const trailLim = [];
+  let qhead = 0;
+  let conflicts = 0, decisions = 0, propagations = 0, restarts = 0;
+  let varInc = 1.0;
+  const VAR_DECAY = 0.95;
+
+  const heap = [];
+  const heapPos = new Int32Array(nvars).fill(-1);
+  const inHeap = new Uint8Array(nvars);
+  const heapGreater = (a, b) => {
+    if (activity[a] !== activity[b]) return activity[a] > activity[b];
+    return a < b;
+  };
+  function heapSwap(i, j) {
+    const t = heap[i]; heap[i] = heap[j]; heap[j] = t;
+    heapPos[heap[i]] = i; heapPos[heap[j]] = j;
+  }
+  function heapUp(i) {
+    while (i > 0) {
+      const par = (i - 1) >> 1;
+      if (heapGreater(heap[i], heap[par])) { heapSwap(i, par); i = par; } else break;
+    }
+  }
+  function heapDown(i) {
+    for (;;) {
+      const l = 2 * i + 1, r = l + 1;
+      let m = i;
+      if (l < heap.length && heapGreater(heap[l], heap[m])) m = l;
+      if (r < heap.length && heapGreater(heap[r], heap[m])) m = r;
+      if (m === i) break;
+      heapSwap(i, m); i = m;
+    }
+  }
+  function heapPush(v) {
+    if (inHeap[v]) return;
+    inHeap[v] = 1;
+    heapPos[v] = heap.length;
+    heap.push(v);
+    heapUp(heap.length - 1);
+  }
+  function heapPop() {
+    while (heap.length > 0) {
+      const v = heap[0];
+      const last = heap.pop();
+      inHeap[v] = 0; heapPos[v] = -1;
+      if (heap.length > 0) {
+        heap[0] = last; heapPos[last] = 0;
+        heapDown(0);
+      }
+      if (assign[v] === 0) return v;
+    }
+    return -1;
+  }
+  function heapUpdate(v) {
+    if (inHeap[v]) heapUp(heapPos[v]);
+  }
+  for (let v = 0; v < nvars; v++) heapPush(v);
+
+  function enqueue(p, rsn) {
+    const v = p >> 1;
+    if (assign[v] !== 0) return litTrue(p);
+    assign[v] = (p & 1) === 0 ? 1 : -1;
+    level[v] = trailLim.length;
+    reason[v] = rsn;
+    phase[v] = (p & 1) === 0 ? 1 : 0;
+    trail.push(p);
+    if (inHeap[v]) { inHeap[v] = 0; heapPos[v] = -1; }
+    return true;
+  }
+
+  function propagate() {
+    let confl = -1;
+    while (qhead < trail.length) {
+      const p = trail[qhead++];
+      propagations++;
+      const falseLit = p ^ 1;
+      const ws = watches[falseLit];
+      let i = 0, j = 0;
+      while (i < ws.length) {
+        const ci = ws[i];
+        const cl = clauses[ci];
+        const lits = cl.lits;
+        if (lits[0] === falseLit) { lits[0] = lits[1]; lits[1] = falseLit; }
+        if (litTrue(lits[0])) { ws[j++] = ci; i++; continue; }
+        let found = -1;
+        for (let k = 2; k < lits.length; k++) {
+          if (!litFalse(lits[k])) { found = k; break; }
+        }
+        if (found !== -1) {
+          lits[1] = lits[found];
+          lits[found] = falseLit;
+          watches[lits[1]].push(ci);
+          i++;
+          continue;
+        }
+        ws[j++] = ci;
+        i++;
+        if (litFalse(lits[0])) { confl = ci; break; }
+        if (!enqueue(lits[0], ci)) { confl = ci; break; }
+      }
+      while (i < ws.length) ws[j++] = ws[i++];
+      ws.length = j;
+      if (confl !== -1) {
+        qhead = trail.length;
+        return confl;
+      }
+    }
+    return -1;
+  }
+
+  function backtrack(toLevel) {
+    while (trailLim.length > toLevel) {
+      const start = trailLim.pop();
+      for (let i = trail.length - 1; i >= start; i--) {
+        const v = trail[i] >> 1;
+        assign[v] = 0;
+        level[v] = 0;
+        reason[v] = -1;
+        heapPush(v);
+      }
+      trail.length = start;
+    }
+    qhead = trail.length;
+  }
+
+  function bumpVar(v) {
+    activity[v] += varInc;
+    if (activity[v] > 1e100) {
+      for (let i = 0; i < nvars; i++) activity[i] *= 1e-100;
+      varInc *= 1e-100;
+    }
+    heapUpdate(v);
+  }
+
+  function analyze(confl) {
+    const learnt = [];
+    let idx = trail.length - 1;
+    let p = -1;
+    let pathC = 0;
+    do {
+      const cl = clauses[confl];
+      const lits = cl.lits;
+      for (let k = (p === -1 ? 0 : 1); k < lits.length; k++) {
+        const q = lits[k];
+        const v = q >> 1;
+        if (assign[v] === 0) continue;
+        if (!seen[v] && level[v] > 0) {
+          bumpVar(v);
+          seen[v] = 1;
+          if (level[v] === trailLim.length) pathC++;
+          else learnt.push(q);
+        }
+      }
+      while (idx >= 0) {
+        const q = trail[idx--];
+        if (seen[q >> 1]) break;
+      }
+      p = trail[idx + 1];
+      confl = reason[p >> 1];
+      seen[p >> 1] = 0;
+      pathC--;
+    } while (pathC > 0);
+    learnt.unshift(p ^ 1);
+    for (const q of learnt) seen[q >> 1] = 0;
+    const lbd = new Set(learnt.map((q) => level[q >> 1])).size;
+    let backLevel = 0;
+    if (learnt.length > 1) {
+      let maxI = 1;
+      for (let i = 2; i < learnt.length; i++) {
+        if (level[learnt[i] >> 1] > level[learnt[maxI] >> 1]) maxI = i;
+      }
+      const tmp = learnt[1]; learnt[1] = learnt[maxI]; learnt[maxI] = tmp;
+      backLevel = level[learnt[1] >> 1];
+    }
+    return { backLevel, learnt, lbd };
+  }
+
+  function luby(i) {
+    let k = 1;
+    while ((1 << k) - 1 < i) k++;
+    if (i === (1 << k) - 1) return 1 << (k - 1);
+    return luby(i - (1 << (k - 1)) + 1);
+  }
+
+  for (let ci = 0; ci < clauses.length; ci++) {
+    const lits = clauses[ci].lits;
+    if (lits.length === 1) {
+      if (!enqueue(lits[0], -1)) return { status: 'unsat', conflicts: 0, decisions: 0, propagations: 0 };
+    }
+  }
+  let confl = propagate();
+  if (confl !== -1) return { status: 'unsat', conflicts: 0, decisions: 0, propagations };
+
+  let nextRestart = 100;
+  let restartIdx = 1;
+  let reduceTimer = 0;
+
+  while (true) {
+    const v = heapPop();
+    if (v === -1) {
+      return { status: 'sat', model: assign.slice(), conflicts, decisions, propagations, restarts };
+    }
+    decisions++;
+    trailLim.push(trail.length);
+    enqueue(phase[v] ? 2 * v : 2 * v + 1, -1);
+    for (;;) {
+      confl = propagate();
+      if (confl === -1) break;
+      conflicts++;
+      if (conflicts >= maxConflicts) {
+        return { status: 'unknown', conflicts, decisions, propagations, restarts };
+      }
+      if (trailLim.length === 0) return { status: 'unsat', conflicts, decisions, propagations, restarts };
+      const { backLevel, learnt, lbd } = analyze(confl);
+      varInc /= VAR_DECAY;
+      const lits = new Int32Array(learnt);
+      const ci = clauses.length;
+      clauses.push({ lits, learnt: true, lbd, activity: 0 });
+      if (lits.length > 1) {
+        watches[lits[0]].push(ci);
+        watches[lits[1]].push(ci);
+      }
+      backtrack(backLevel);
+      if (lits.length === 1) {
+        if (!enqueue(lits[0], ci)) return { status: 'unsat', conflicts, decisions, propagations, restarts };
+      } else {
+        enqueue(lits[0], ci);
+      }
+      if (conflicts >= nextRestart) {
+        restarts++;
+        backtrack(0);
+        nextRestart = conflicts + luby(restartIdx++) * 100;
+        break;
+      }
+      if (++reduceTimer >= 2000) {
+        reduceTimer = 0;
+        const locked = new Set();
+        for (let i = 0; i < trail.length; i++) {
+          const r = reason[trail[i] >> 1];
+          if (r >= 0 && clauses[r].learnt) locked.add(r);
+        }
+        const cands = [];
+        for (let i = 0; i < clauses.length; i++) {
+          if (clauses[i].learnt && !locked.has(i)) cands.push(i);
+        }
+        cands.sort((a, b) => clauses[b].lbd - clauses[a].lbd);
+        const remove = new Set(cands.slice(0, cands.length >> 1));
+        if (remove.size > 0) {
+          for (const i of remove) clauses[i].deleted = true;
+          for (let w = 0; w < watches.length; w++) {
+            const ws = watches[w];
+            let j = 0;
+            for (let k = 0; k < ws.length; k++) if (!clauses[ws[k]].deleted) ws[j++] = ws[k];
+            ws.length = j;
+          }
+        }
+      }
+    }
+  }
 }
 
 function parsePuzzle(text) {
@@ -283,9 +691,10 @@ function budgetFor(p) {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const cdclBudget = { calls: 0, maxCalls: 2 };
 for (const id of readdirSync(I).sort()) {
   const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const r = solvePuzzle(p, budgetFor(p));
+  const r = solvePuzzle(p, budgetFor(p), cdclBudget);
   const lines = [];
   for (let y = 0; y < p.height; y++) {
     let s = '';
