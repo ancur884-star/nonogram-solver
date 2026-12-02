@@ -1,15 +1,12 @@
-// Nonogram solver v4: exact DP line solving to a fixpoint, full probing
-// (every unknown cell tried both ways; a contradiction forces the other
-// value and adopts that trial's propagated grid; cells both trials agree
-// on are set), and depth-first search branching on the most constrained
-// line's first unknown cell. For unsolved MEDIUMS (max side <= 50) a
-// deterministic MiniSat-style CDCL SAT solver (order+cover encoding,
-// 12,000-conflict budget, max 2 CDCL calls per set) is the fallback; it
-// solves the hard mediums the DFS cannot (5.6k conflicts, ~4.5s each).
-// Bigs are not given to the CDCL (minutes per puzzle there).
-// Deterministic: fixed work budgets counted in line solves / conflicts,
-// never the wall clock; no randomness, no clock reads.
-// Budgets by puzzle size (max side): <=30: 50k, <=50: 400k, else 40k work.
+// Nonogram solver v5: DnC/RRR first (Elser's divide-and-concur; per-line
+// min-cost placement DP + Douglas-Rachford iteration), then the v4 exact
+// solver (DP line solving to a fixpoint, full probing, DFS, and a
+// MiniSat-style CDCL SAT fallback for unsolved mediums) for the puzzles
+// RRR misses. Bigs (max side >= 60) get two RRR attempts
+// (beta 0.8/4000 iters seed 0, beta 0.7/2000 iters seed 1); smalls/mediums
+// get one RRR attempt (beta 0.8/2000 iters) then the exact fallback.
+// Deterministic: fixed iteration/work budgets, fixed-seed init, no wall
+// clock, no randomness, no clock reads.
 // Unsolved puzzles still write a valid-format grid (unknowns as '.').
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -675,6 +672,112 @@ function solveCDCL(nvars, dimacsClauses, opts = {}) {
   }
 }
 
+// ---------- DnC / RRR solver (Elser's divide-and-concur) ----------
+// Two real copies per cell (row view R, column view C). PA projects each
+// line onto its nearest valid placement (min-cost placement DP); PB
+// concurs (averages) the copies. Iteration is Douglas-Rachford / RRR.
+// Deterministic: fixed iteration budget, fixed-seed xorshift init (a pure
+// function of the puzzle), no wall clock, no randomness.
+function puzzleHash(p) {
+  let h = 0x811c9dc5;
+  const mix = (v) => { h ^= v & 0xff; h = Math.imul(h, 0x01000193); h ^= (v >> 8) & 0xff; h = Math.imul(h, 0x01000193); };
+  for (const c of p.rows) for (const v of c) mix(v + 1);
+  mix(0x9e37);
+  for (const c of p.cols) for (const v of c) mix(v + 1);
+  return h >>> 0;
+}
+
+function xorshift32(seed) {
+  let s = seed >>> 0 || 1;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >> 17;
+    s ^= s << 5; s >>>= 0;
+    return (s >>> 0) / 4294967296;
+  };
+}
+
+// Nearest valid placement of line values v (length n) under clue blocks.
+// Minimizes sum (v_j - b_j)^2 = const + sum over filled cells (1 - 2 v_j).
+// DP: G[k][i] = min delta-sum placing first k blocks in first i cells.
+// Writes 0/1 into out. Returns false if no placement exists.
+function projectLine(v, clue, G, PD, n, out) {
+  const m = clue.length;
+  const W = n + 1;
+  for (let i = 0; i < n; i++) PD[i + 1] = PD[i] + (1 - 2 * v[i]);
+  for (let i = 0; i <= n; i++) G[i] = 0;
+  for (let k = 1; k <= m; k++) {
+    const b = clue[k - 1];
+    const base = k * W, prev = (k - 1) * W;
+    G[base] = Infinity;
+    for (let i = 1; i <= n; i++) {
+      let best = G[base + i - 1];
+      if (i >= b) {
+        let pv;
+        if (k === 1) pv = 0;
+        else { const j = i - b - 1; pv = j >= 0 ? G[prev + j] : Infinity; }
+        if (pv !== Infinity) {
+          const cand = pv + (PD[i] - PD[i - b]);
+          if (cand < best) best = cand;
+        }
+      }
+      G[base + i] = best;
+    }
+  }
+  if (m > 0 && G[m * W + n] === Infinity) return false;
+  out.fill(0);
+  let k = m, i = n;
+  while (k > 0) {
+    const base = k * W;
+    if (i <= 0) return false;
+    if (G[base + i] === G[base + i - 1]) { i--; continue; }
+    const b = clue[k - 1];
+    for (let j = i - b; j < i; j++) out[j] = 1;
+    if (k === 1) break;
+    i = i - b - 1;
+    k--;
+  }
+  return true;
+}
+
+// Solve one puzzle with DnC/RRR. Returns {ok, grid, iters}; grid is a
+// Float64Array of 0/1 (the agreed row projection) when ok.
+function solveDnC(p, beta, maxIter, seedBase) {
+  const { width: W, height: H, rows, cols } = p;
+  const N = W * H;
+  const xR = new Float64Array(N), xC = new Float64Array(N);
+  const aR = new Float64Array(N), aC = new Float64Array(N);
+  const seed = (puzzleHash(p) ^ (seedBase ?? 0x9e3779b9)) >>> 0;
+  const rnd = xorshift32(seed);
+  for (let i = 0; i < N; i++) { xR[i] = rnd(); xC[i] = rnd(); }
+  const rowSc = rows.map((clue) => ({ clue, G: new Float64Array((clue.length + 1) * (W + 1)), PD: new Float64Array(W + 1) }));
+  const colSc = cols.map((clue) => ({ clue, G: new Float64Array((clue.length + 1) * (H + 1)), PD: new Float64Array(H + 1) }));
+  const vtmp = new Float64Array(Math.max(W, H));
+  const otmp = new Float64Array(Math.max(W, H));
+  let it = 0;
+  for (; it < maxIter; it++) {
+    for (let y = 0; y < H; y++) {
+      projectLine(xR.subarray(y * W, (y + 1) * W), rows[y], rowSc[y].G, rowSc[y].PD, W, aR.subarray(y * W, (y + 1) * W));
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) vtmp[y] = xC[y * W + x];
+      projectLine(vtmp.subarray(0, H), cols[x], colSc[x].G, colSc[x].PD, H, otmp);
+      for (let y = 0; y < H; y++) aC[y * W + x] = otmp[y];
+    }
+    let agree = true;
+    for (let i = 0; i < N; i++) if (aR[i] !== aC[i]) { agree = false; break; }
+    if (agree) return { ok: true, grid: aR.slice(), iters: it + 1 };
+    for (let i = 0; i < N; i++) {
+      const yR = 2 * aR[i] - xR[i];
+      const yC = 2 * aC[i] - xC[i];
+      const avg = (yR + yC) * 0.5;
+      xR[i] += beta * (avg - aR[i]);
+      xC[i] += beta * (avg - aC[i]);
+    }
+  }
+  return { ok: false, grid: null, iters: it };
+}
+
 function parsePuzzle(text) {
   const lines = text.trim().split('\n');
   const [width, height] = lines[0].split(' ').map(Number);
@@ -694,11 +797,26 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const cdclBudget = { calls: 0, maxCalls: 2 };
 for (const id of readdirSync(I).sort()) {
   const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const r = solvePuzzle(p, budgetFor(p), cdclBudget);
+  const big = Math.max(p.width, p.height) >= 60;
+  let grid = null;
+  const attempts = big ? [[0.8, 4000, 0], [0.7, 2000, 1]] : [[0.8, 2000, 0]];
+  for (const [beta, maxIter, a] of attempts) {
+    const r = solveDnC(p, beta, maxIter, 0x9e3779b9 + a * 0x1000193);
+    if (r.ok && verify(p, r.grid)) {
+      grid = new Int8Array(p.width * p.height);
+      for (let i = 0; i < grid.length; i++) grid[i] = r.grid[i] === 1 ? FILLED : EMPTY;
+      break;
+    }
+  }
+  if (!grid && !big) {
+    const ex = solvePuzzle(p, budgetFor(p), cdclBudget);
+    grid = ex.grid;
+  }
+  if (!grid) grid = new Int8Array(p.width * p.height);
   const lines = [];
   for (let y = 0; y < p.height; y++) {
     let s = '';
-    for (let x = 0; x < p.width; x++) s += r.grid[y * p.width + x] === FILLED ? '#' : '.';
+    for (let x = 0; x < p.width; x++) s += grid[y * p.width + x] === FILLED ? '#' : '.';
     lines.push(s);
   }
   mkdirSync(join(O, id), { recursive: true });
